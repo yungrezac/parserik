@@ -8,8 +8,9 @@ import math
 import os
 from openpyxl import Workbook
 from openpyxl.styles import PatternFill, Font, Alignment, Border, Side, NamedStyle
+from openpyxl.utils import get_column_letter
 import json
-from flask import Flask, request, Response, render_template
+from flask import Flask, request, Response, render_template, send_from_directory
 
 # Заголовки, маскирующиеся под реальный браузер
 headers = {
@@ -26,6 +27,31 @@ headers = {
     'Sec-Fetch-Site': 'cross-site',
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
 }
+
+# Загрузка подкатегорий
+try:
+    with open('subcategories.json', 'r', encoding='utf-8') as f:
+        SUBCATEGORIES_DATA = json.load(f)
+except FileNotFoundError:
+    SUBCATEGORIES_DATA = {}
+
+# Flatten ID -> Columns map
+SUBJECT_COLUMNS_MAP = {}
+for cat, subcats in SUBCATEGORIES_DATA.items():
+    for subcat_name, info in subcats.items():
+        if isinstance(info, dict) and 'id' in info and 'columns' in info:
+            SUBJECT_COLUMNS_MAP[str(info['id'])] = info['columns']
+
+DEFAULT_COLUMNS = [
+    'Группа', 'Артикул продавца', 'Артикул WB', 'Наименование', 'Категория продавца', 'Бренд', 'Описание', 'Фото', 'Видео',
+    'Полное наименование товара', 'Состав', 'Баркод', 'Вес с упаковкой (кг)', 'Вес товара без упаковки (г)',
+    'Высота упаковки', 'Длина упаковки', 'Ширина упаковки', 'Дата окончания действия сертификата/декларации',
+    'Дата регистрации сертификата/декларации', 'Номер декларации соответствия', 'Номер сертификата соответствия',
+    'Свидетельство о регистрации СГР', 'SPF', 'Артикул OZON', 'Возрастные ограничения', 'Время нанесения', 'Действие',
+    'ИКПУ', 'Код упаковки', 'Комплектация', 'Назначение косметического средства', 'Назначение подарка', 'Объем товара',
+    'Повод', 'Раздел меню', 'Срок годности', 'Страна производства', 'ТНВЭД', 'Тип доставки', 'Тип кожи', 'Упаковка',
+    'Форма упаковки', 'Ставка НДС'
+]
 
 def make_request(url, headers, timeout=10, retries=5, backoff_factor=2):
     """Надежная функция для выполнения HTTP-запросов с повторными попытками."""
@@ -148,10 +174,16 @@ def stream_parser(seller_id, brand_id, xsubject_id=None):
 
     # 4. Маппинг данных и создание файла
     yield json.dumps({'type': 'log', 'message': 'Формирование итоговой таблицы...'})
-    mapped_data = map_data(all_products, baskets) # Передаем baskets в map_data
+
+    # Determine columns
+    columns = DEFAULT_COLUMNS
+    if xsubject_id and str(xsubject_id) in SUBJECT_COLUMNS_MAP:
+        columns = SUBJECT_COLUMNS_MAP[str(xsubject_id)]
+
+    mapped_data = map_data(all_products, columns)
 
     yield json.dumps({'type': 'log', 'message': 'Создание Excel-файла...'})
-    output_path = create_excel_file(mapped_data)
+    output_path = create_excel_file(mapped_data, columns)
     if not output_path:
         raise Exception("Не удалось создать Excel-файл.")
 
@@ -167,7 +199,7 @@ def stream_parser(seller_id, brand_id, xsubject_id=None):
     })
 
 
-# --- Вспомогательные функции (без критических изменений) ---
+# --- Вспомогательные функции ---
 def check_string(s): return bool(re.fullmatch(r'(\d+%3B)*\d+', s))
 def parse_input(input_str):
     parts = input_str.split()
@@ -210,79 +242,77 @@ def get_host_by_range(range_value, route_map):
             return host_info['host']
     return ''
 
-def map_data(data, baskets):
-    new_data = []
-    for item in data:
-        advanced = item.get('advanced')
-        if not advanced: continue
-        
-        options = advanced.get('options', [])
-        grouped_options = advanced.get('grouped_options', [])
-        
-        dimensions_group = find_options_by_group_name(grouped_options, 'Габариты')
-        advanced_info_group = find_options_by_group_name(grouped_options, 'Дополнительная информация')
-        cosmetics_group = find_options_by_group_name(grouped_options, 'Косметическое средство')
+def get_value_for_column(item, column_name):
+    advanced = item.get('advanced', {})
+    options = advanced.get('options', [])
+    grouped_options = advanced.get('grouped_options', [])
 
+    # Direct mappings
+    if column_name == 'Артикул продавца':
+        return item.get('vendorCode', '')
+    if column_name == 'Наименование':
+        return item.get('name', '')
+    if column_name == 'Бренд':
+        return item.get('brand', '')
+    if column_name == 'Категория продавца':
+        return advanced.get('subj_root_name', '')
+    if column_name == 'Описание':
+        return advanced.get('description', '')
+    if column_name == 'Полное наименование товара':
+        return advanced.get('name', '')
+    if column_name == 'Артикул WB':
+        return str(item.get('id', ''))
+
+    # Static values
+    if column_name == 'Ставка НДС':
+        return '20' # Assuming standard VAT
+
+    # Certificates
+    if column_name in ['Дата окончания действия сертификата/декларации', 'Дата регистрации сертификата/декларации',
+                       'Номер декларации соответствия', 'Номер сертификата соответствия', 'Свидетельство о регистрации СГР']:
         certificates = advanced.get('certificates', [])
-        cert_end_date, cert_reg_date, declaration_num, certificate_num, sgr_num = '', '', '', '', ''
         if certificates:
             cert = certificates[0]
-            cert_end_date = cert.get('end_date','')
-            cert_reg_date = cert.get('start_date','')
-            if 'ЕАЭС' in cert.get('__name', ''):
-                declaration_num = cert.get('number', '')
-            else:
-                certificate_num = cert.get('number', '')
+            if column_name == 'Дата окончания действия сертификата/декларации':
+                return cert.get('end_date', '')
+            if column_name == 'Дата регистрации сертификата/декларации':
+                return cert.get('start_date', '')
+            if column_name == 'Номер декларации соответствия':
+                if 'ЕАЭС' in cert.get('__name', ''):
+                    return cert.get('number', '')
+            if column_name == 'Номер сертификата соответствия':
+                 if 'ЕАЭС' not in cert.get('__name', ''):
+                    return cert.get('number', '')
+            # SGR logic from original code was empty string unless logic added?
+            # Original code set sgr_num = '' and didn't really populate it from certificates except basic extraction.
+            # We'll leave it empty if not found.
 
-        new_item = {
-            'Группа': '', 
-            'Артикул продавца': item.get('vendorCode', ''),
-            'Артикул WB': '',  # Оставляем пустым
-            'Наименование': item.get('name', ''),
-            'Категория продавца': advanced.get('subj_root_name', ''), 
-            'Бренд': item.get('brand', ''),
-            'Описание': advanced.get('description', ''),
-            'Фото': '',  # Оставляем пустым
-            'Видео': '',  # Оставляем пустым
-            'Полное наименование товара': advanced.get('name', ''),
-            'Состав': find_value_in_arrays(options, advanced_info_group, search_name='Состав'),
-            'Баркод': '', 
-            'Вес с упаковкой (кг)': extract_number(find_value_in_arrays(options, dimensions_group, search_name='Вес с упаковкой (кг)')),
-            'Вес товара без упаковки (г)': extract_number(find_value_in_arrays(options, dimensions_group, search_name='Вес товара без упаковки (г)')),
-            'Высота упаковки': extract_number(find_value_in_arrays(options, dimensions_group, search_name='Высота упаковки')),
-            'Длина упаковки': extract_number(find_value_in_arrays(options, dimensions_group, search_name='Длина упаковки')),
-            'Ширина упаковки': extract_number(find_value_in_arrays(options, dimensions_group, search_name='Ширина упаковки')),
-            'Дата окончания действия сертификата/декларации': cert_end_date,
-            'Дата регистрации сертификата/декларации': cert_reg_date,
-            'Номер декларации соответствия': declaration_num,
-            'Номер сертификата соответствия': certificate_num,
-            'Свидетельство о регистрации СГР': sgr_num,
-            'SPF': find_value_in_arrays(options, cosmetics_group, search_name='SPF'),
-            'Артикул OZON': '', 
-            'Возрастные ограничения': find_value_in_arrays(options, advanced_info_group, search_name='Возрастные ограничения'),
-            'Время нанесения': find_value_in_arrays(options, cosmetics_group, search_name='Время нанесения'),
-            'Действие': find_value_in_arrays(options, cosmetics_group, search_name='Действие'),
-            'ИКПУ': '', 
-            'Код упаковки': '', 
-            'Комплектация': find_value_in_arrays(options, advanced_info_group, search_name='Комплектация'),
-            'Назначение косметического средства': find_value_in_arrays(options, advanced_info_group, search_name='Назначение косметического средства'),
-            'Назначение подарка': '', 
-            'Объем товара': extract_number(find_value_in_arrays(options, cosmetics_group, search_name='Объем товара')),
-            'Повод': '', 
-            'Раздел меню': '', 
-            'Срок годности': find_value_in_arrays(options, advanced_info_group, search_name='Срок годности'),
-            'Страна производства': find_value_in_arrays(options, advanced_info_group, search_name='Страна производства'),
-            'ТНВЭД': find_value_in_arrays(options, advanced_info_group, search_name='ТН ВЭД'),
-            'Тип доставки': '', 
-            'Тип кожи': find_value_in_arrays(options, cosmetics_group, search_name='Тип кожи'),
-            'Упаковка': find_value_in_arrays(options, advanced_info_group, search_name='Упаковка'),
-            'Форма упаковки': '', 
-            'Ставка НДС': '20'
-        }
-        new_data.append(new_item)
+    # Try options
+    # Flatten grouped options for search
+    all_options = options[:]
+    for group in grouped_options:
+        if 'options' in group:
+            all_options.extend(group['options'])
+
+    val = find_value_in_arrays(all_options, search_name=column_name)
+    if val:
+        # Check if we need to extract number
+        if column_name in ['Вес с упаковкой (кг)', 'Вес товара без упаковки (г)', 'Высота упаковки', 'Длина упаковки', 'Ширина упаковки', 'Объем товара']:
+            return extract_number(val)
+        return val
+
+    return ''
+
+def map_data(data, columns):
+    new_data = []
+    for item in data:
+        row = {}
+        for col in columns:
+            row[col] = get_value_for_column(item, col)
+        new_data.append(row)
     return new_data
 
-def create_excel_file(data):
+def create_excel_file(data, columns):
     if not data:
         return None
 
@@ -295,156 +325,172 @@ def create_excel_file(data):
     wb = Workbook()
     ws = wb.active
 
-    # Стили
-    header_style_s0 = NamedStyle(name="header_style_s0")
-    header_style_s0.fill = PatternFill(start_color="ECDAFF", end_color="ECDAFF", fill_type="solid")
-    header_style_s0.font = Font(name='Calibri', size=16)
-    header_style_s0.alignment = Alignment(vertical='bottom')
+    # Determine if we should use the complex header
+    # We use complex header only if columns exactly match DEFAULT_COLUMNS
+    use_complex_header = (columns == DEFAULT_COLUMNS)
 
-    header_style_s1 = NamedStyle(name="header_style_s1")
-    header_style_s1.fill = PatternFill(start_color="ECDAFF", end_color="ECDAFF", fill_type="solid")
-    header_style_s1.font = Font(name='Calibri', size=12)
-    header_style_s1.alignment = Alignment(vertical='bottom')
+    if use_complex_header:
+         # Стили
+        header_style_s0 = NamedStyle(name="header_style_s0")
+        header_style_s0.fill = PatternFill(start_color="ECDAFF", end_color="ECDAFF", fill_type="solid")
+        header_style_s0.font = Font(name='Calibri', size=16)
+        header_style_s0.alignment = Alignment(vertical='bottom')
 
-    header_style_s2 = NamedStyle(name="header_style_s2")
-    header_style_s2.fill = PatternFill(start_color="9A41FE", end_color="9A41FE", fill_type="solid")
-    header_style_s2.font = Font(name='Calibri', size=12, bold=True, color="FFFFFF")
-    header_style_s2.alignment = Alignment(vertical='center')
+        header_style_s1 = NamedStyle(name="header_style_s1")
+        header_style_s1.fill = PatternFill(start_color="ECDAFF", end_color="ECDAFF", fill_type="solid")
+        header_style_s1.font = Font(name='Calibri', size=12)
+        header_style_s1.alignment = Alignment(vertical='bottom')
 
-    description_style_s3 = NamedStyle(name="description_style_s3")
-    description_style_s3.fill = PatternFill(start_color="F0F0F3", end_color="F0F0F3", fill_type="solid")
-    description_style_s3.font = Font(name='Calibri', size=10)
-    description_style_s3.alignment = Alignment(vertical='top', wrap_text=True)
+        header_style_s2 = NamedStyle(name="header_style_s2")
+        header_style_s2.fill = PatternFill(start_color="9A41FE", end_color="9A41FE", fill_type="solid")
+        header_style_s2.font = Font(name='Calibri', size=12, bold=True, color="FFFFFF")
+        header_style_s2.alignment = Alignment(vertical='center')
 
-    wb.add_named_style(header_style_s0)
-    wb.add_named_style(header_style_s1)
-    wb.add_named_style(header_style_s2)
-    wb.add_named_style(description_style_s3)
+        description_style_s3 = NamedStyle(name="description_style_s3")
+        description_style_s3.fill = PatternFill(start_color="F0F0F3", end_color="F0F0F3", fill_type="solid")
+        description_style_s3.font = Font(name='Calibri', size=10)
+        description_style_s3.alignment = Alignment(vertical='top', wrap_text=True)
 
-    # --- Заголовки ---
-    # Строка 1 - объединенные ячейки согласно требованиям
-    # Создаем строку с правильным распределением текста по объединенным ячейкам
-    row1_data = [''] * 43  # Создаем пустую строку из 43 ячеек
-    
-    # Заполняем ячейки, которые будут объединены
-    ws.append(row1_data)
-    
-    # Объединение ячеек в строке 1
-    ws.merge_cells('C1:K1')  # Основная информация C - K
-    ws.merge_cells('L1:L1')  # Размеры и Баркоды L
-    ws.merge_cells('M1:Q1')  # Габариты M - Q
-    ws.merge_cells('R1:V1')  # Документы R - V
-    ws.merge_cells('W1:AP1') # Дополнительная информация W - AP
-    ws.merge_cells('AQ1:AQ1') # Цены AQ
-    
-    # Заполняем объединенные ячейки текстом
-    ws['C1'] = 'Основная информация'
-    ws['L1'] = 'Размеры и Баркоды'
-    ws['M1'] = 'Габариты'
-    ws['R1'] = 'Документы'
-    ws['W1'] = 'Дополнительная информация'
-    ws['AQ1'] = 'Цены'
-    
-    for cell in ws[1]:
-        cell.style = header_style_s0
-    ws.row_dimensions[1].height = 41
+        wb.add_named_style(header_style_s0)
+        wb.add_named_style(header_style_s1)
+        wb.add_named_style(header_style_s2)
+        wb.add_named_style(description_style_s3)
 
-    # Строка 2 - такое же объединение как в строке 1
-    row2_data = [''] * 43
-    ws.append(row2_data)
-    
-    # Объединение ячеек в строке 2 (такое же как в строке 1)
-    ws.merge_cells('C2:K2')  # Основная информация C - K
-    ws.merge_cells('L2:L2')  # Размеры и Баркоды L
-    ws.merge_cells('M2:Q2')  # Габариты M - Q
-    ws.merge_cells('R2:V2')  # Документы R - V
-    ws.merge_cells('W2:AP2') # Дополнительная информация W - AP
-    ws.merge_cells('AQ2:AQ2') # Цены AQ
-    
-    for cell in ws[2]:
-        cell.style = header_style_s1
-    ws.row_dimensions[2].height = 63
+        # --- Заголовки ---
+        # Строка 1 - объединенные ячейки согласно требованиям
+        # Создаем строку с правильным распределением текста по объединенным ячейкам
+        row1_data = [''] * 43  # Создаем пустую строку из 43 ячеек
 
-    # Строка 3 - заголовки столбцов
-    headers_row3 = ['Группа', 'Артикул продавца', 'Артикул WB', 'Наименование', 'Категория продавца', 'Бренд', 'Описание', 'Фото', 'Видео', 'Полное наименование товара', 'Состав', 'Баркод', 'Вес с упаковкой (кг)', 'Вес товара без упаковки (г)', 'Высота упаковки', 'Длина упаковки', 'Ширина упаковки', 'Дата окончания действия сертификата/декларации', 'Дата регистрации сертификата/декларации', 'Номер декларации соответствия', 'Номер сертификата соответствия', 'Свидетельство о регистрации СГР', 'SPF', 'Артикул OZON', 'Возрастные ограничения', 'Время нанесения', 'Действие', 'ИКПУ', 'Код упаковки', 'Комплектация', 'Назначение косметического средства', 'Назначение подарка', 'Объем товара', 'Повод', 'Раздел меню', 'Срок годности', 'Страна производства', 'ТНВЭД', 'Тип доставки', 'Тип кожи', 'Упаковка', 'Форма упаковки', 'Ставка НДС', '']
-    ws.append(headers_row3)
-    for cell in ws[3]:
-        cell.style = header_style_s2
+        # Заполняем ячейки, которые будут объединены
+        ws.append(row1_data)
 
-    ws.row_dimensions[3].height = 41
-    
-    # Строка 4 - описания
-    descriptions_row4 = [
-        '',
-        'Это номер или название, по которому вы сможете идентифицировать свой товар.',
-        'Уникальный идентификатор карточки, который присваивается после успешного создания товара.',
-        '',
-        'Категория выбирается строго из справочника, справочник можно посмотреть через единичное создание карточек.',
-        '',
-        'Если вы не заполните характеристики, то мы постараемся заполнить их сами из вашего описания или по фото товара.',
-        "Список ссылок на фотографии разделённый ';' (Количество - до 30 шт.)",
-        'Ссылка на видео (Количество - 1 шт.)',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 20',
-        '',
-        'Единица измерения: кг',
-        'Единица измерения: г',
-        'Единица измерения: см',
-        'Единица измерения: см',
-        'Единица измерения: см',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 3',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 3',
-        'Максимальное количество значений: 3',
-        'Максимальное количество значений: 3',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 12',
-        'Максимальное количество значений: 3',
-        'Максимальное количество значений: 3',
-        'Единица измерения: мл',
-        'Максимальное количество значений: 3',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 3',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 3',
-        'Максимальное количество значений: 1',
-        'Максимальное количество значений: 1',
-        ''
-    ]
-    ws.append(descriptions_row4)
-    for cell in ws[4]:
-        cell.style = description_style_s3
-    ws.row_dimensions[4].height = 56
+        # Объединение ячеек в строке 1
+        ws.merge_cells('C1:K1')  # Основная информация C - K
+        ws.merge_cells('L1:L1')  # Размеры и Баркоды L
+        ws.merge_cells('M1:Q1')  # Габариты M - Q
+        ws.merge_cells('R1:V1')  # Документы R - V
+        ws.merge_cells('W1:AP1') # Дополнительная информация W - AP
+        ws.merge_cells('AQ1:AQ1') # Цены AQ
 
-    # --- Закрепление столбцов A и B ---
-    ws.freeze_panes = 'C1'
+        # Заполняем объединенные ячейки текстом
+        ws['C1'] = 'Основная информация'
+        ws['L1'] = 'Размеры и Баркоды'
+        ws['M1'] = 'Габариты'
+        ws['R1'] = 'Документы'
+        ws['W1'] = 'Дополнительная информация'
+        ws['AQ1'] = 'Цены'
+
+        for cell in ws[1]:
+            cell.style = header_style_s0
+        ws.row_dimensions[1].height = 41
+
+        # Строка 2 - такое же объединение как в строке 1
+        row2_data = [''] * 43
+        ws.append(row2_data)
+
+        # Объединение ячеек в строке 2 (такое же как в строке 1)
+        ws.merge_cells('C2:K2')  # Основная информация C - K
+        ws.merge_cells('L2:L2')  # Размеры и Баркоды L
+        ws.merge_cells('M2:Q2')  # Габариты M - Q
+        ws.merge_cells('R2:V2')  # Документы R - V
+        ws.merge_cells('W2:AP2') # Дополнительная информация W - AP
+        ws.merge_cells('AQ2:AQ2') # Цены AQ
+
+        for cell in ws[2]:
+            cell.style = header_style_s1
+        ws.row_dimensions[2].height = 63
+
+        # Строка 3 - заголовки столбцов
+        ws.append(columns)
+        for cell in ws[3]:
+            cell.style = header_style_s2
+
+        ws.row_dimensions[3].height = 41
+
+        # Строка 4 - описания (HARDCODED for default columns)
+        descriptions_row4 = [
+            '',
+            'Это номер или название, по которому вы сможете идентифицировать свой товар.',
+            'Уникальный идентификатор карточки, который присваивается после успешного создания товара.',
+            '',
+            'Категория выбирается строго из справочника, справочник можно посмотреть через единичное создание карточек.',
+            '',
+            'Если вы не заполните характеристики, то мы постараемся заполнить их сами из вашего описания или по фото товара.',
+            "Список ссылок на фотографии разделённый ';' (Количество - до 30 шт.)",
+            'Ссылка на видео (Количество - 1 шт.)',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 20',
+            '',
+            'Единица измерения: кг',
+            'Единица измерения: г',
+            'Единица измерения: см',
+            'Единица измерения: см',
+            'Единица измерения: см',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 3',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 3',
+            'Максимальное количество значений: 3',
+            'Максимальное количество значений: 3',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 12',
+            'Максимальное количество значений: 3',
+            'Максимальное количество значений: 3',
+            'Единица измерения: мл',
+            'Максимальное количество значений: 3',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 3',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 3',
+            'Максимальное количество значений: 1',
+            'Максимальное количество значений: 1',
+            ''
+        ]
+        ws.append(descriptions_row4)
+        for cell in ws[4]:
+            cell.style = description_style_s3
+        ws.row_dimensions[4].height = 56
+
+        # --- Закрепление столбцов A и B ---
+        ws.freeze_panes = 'C1'
+
+    else:
+        # Simple header for dynamic columns
+        header_style = NamedStyle(name="header_style")
+        header_style.fill = PatternFill(start_color="9A41FE", end_color="9A41FE", fill_type="solid")
+        header_style.font = Font(name='Calibri', size=12, bold=True, color="FFFFFF")
+        header_style.alignment = Alignment(vertical='center')
+        wb.add_named_style(header_style)
+
+        ws.append(columns)
+        for cell in ws[1]:
+            cell.style = header_style
+        ws.row_dimensions[1].height = 30
 
     # --- Данные ---
     if data:
-        # Используем headers_row3 для обеспечения правильного порядка
         for row_data in data:
             row_to_append = []
-            for header in headers_row3:
+            for header in columns:
                  row_to_append.append(row_data.get(header, ''))
             ws.append(row_to_append)
             
     # Устанавливаем ширину столбцов
-    for col in range(ord('A'), ord('Q') + 1):
-        ws.column_dimensions[chr(col)].width = 30
+    for col_idx, col_name in enumerate(columns, 1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = 25 # Approximate
 
     wb.save(output_path)
     return output_path
 
-# --- Прочие вспомогательные функции (без изменений) ---
+# --- Прочие вспомогательные функции ---
 def find_options_by_group_name(grouped_options, group_name): 
     try: return next((g['options'] for g in grouped_options if g['group_name'] == group_name), [])
     except (TypeError, KeyError): return []
@@ -470,6 +516,14 @@ app = Flask(__name__, template_folder='public')
 def index():
     return render_template('index.html')
 
+@app.route('/categories')
+def categories():
+    return Response(json.dumps(SUBCATEGORIES_DATA, ensure_ascii=False), mimetype='application/json')
+
+@app.route('/download/<filename>')
+def download(filename):
+    return send_from_directory('downloads', filename, as_attachment=True)
+
 @app.route('/stream')
 def stream():
     seller_id = request.args.get('seller_id')
@@ -477,7 +531,12 @@ def stream():
     xsubject_id = request.args.get('xsubject_id')
 
     if not seller_id or not brand_id:
-        return Response(json.dumps({'error': 'Missing seller_id or brand_id'}), mimetype='application/json'), 400
+        # Try to parse from a single string if only seller_id provided (compatibility with old parsing logic?)
+        # But here we get args. Frontend sends seller_id.
+        pass
+
+    if not seller_id: # brand_id might be empty if optional
+         return Response(json.dumps({'error': 'Missing seller_id'}), mimetype='application/json'), 400
 
     def generate():
         try:
